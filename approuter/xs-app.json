@@ -1,5 +1,5 @@
 {
-  "welcomeFile": "/commdasadgatepass-1.0.0/index.html",
+  "welcomeFile": "/commdasadgatepass-1.0.3/index.html",
   "authenticationMethod": "route",
   "routes": [
     {

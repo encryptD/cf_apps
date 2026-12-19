@@ -82,6 +82,8 @@ service GatePassService @(path: '/gatepass') {
   action postGoodsReceipt(
     gateEntryID: UUID,
     poNumber: String,
+    invoiceValue: String(50),
+    invoiceDate: Date,
     itemsJson: String(15000)
   ) returns {
     success: Boolean;
@@ -123,5 +125,11 @@ service GatePassService @(path: '/gatepass') {
   // Read-only operational report rows (Gate Entry + Items + Gate Exit + GRN)
   function getGatePassReport() returns {
     rowsJson: LargeString;
+  };
+
+  // Open Gate Entries for GatePass picker (bypasses OData $top paging which caps ~20)
+  function getOpenGateEntries() returns {
+    entriesJson: LargeString;
+    count: Integer;
   };
 }

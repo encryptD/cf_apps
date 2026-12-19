@@ -30,7 +30,7 @@ data = json.loads(manifest.read_text())
 sap_app = data.setdefault("sap.app", {})
 sap_app["id"] = "com.mdasad.gatepass.test"
 app_ver = sap_app.setdefault("applicationVersion", {})
-app_ver["version"] = "1.0.1"
+app_ver["version"] = "1.0.3"
 manifest.write_text(json.dumps(data, indent=2) + "\n")
 PY
 rm -f "$QA_WEBAPP_DIR/gatepass-ui-test.zip"

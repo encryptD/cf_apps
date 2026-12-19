@@ -58,6 +58,7 @@
         <FunctionImport Name="getGoodsReceiptOpenItems" Function="GatePassService.getGoodsReceiptOpenItems"/>
         <FunctionImport Name="getSalesInvoiceDetails" Function="GatePassService.getSalesInvoiceDetails"/>
         <FunctionImport Name="getGatePassReport" Function="GatePassService.getGatePassReport"/>
+        <FunctionImport Name="getOpenGateEntries" Function="GatePassService.getOpenGateEntries"/>
       </EntityContainer>
       <EntityType Name="Plants">
         <Key>
@@ -289,6 +290,10 @@
       <ComplexType Name="return_GatePassService_getGatePassReport">
         <Property Name="rowsJson" Type="Edm.String"/>
       </ComplexType>
+      <ComplexType Name="return_GatePassService_getOpenGateEntries">
+        <Property Name="entriesJson" Type="Edm.String"/>
+        <Property Name="count" Type="Edm.Int32"/>
+      </ComplexType>
       <Action Name="closeGateEntry" IsBound="false">
         <Parameter Name="gateEntryID" Type="Edm.Guid"/>
         <Parameter Name="gatePassID" Type="Edm.Guid"/>
@@ -325,6 +330,8 @@
       <Action Name="postGoodsReceipt" IsBound="false">
         <Parameter Name="gateEntryID" Type="Edm.Guid"/>
         <Parameter Name="poNumber" Type="Edm.String"/>
+        <Parameter Name="invoiceValue" Type="Edm.String" MaxLength="50"/>
+        <Parameter Name="invoiceDate" Type="Edm.Date"/>
         <Parameter Name="itemsJson" Type="Edm.String" MaxLength="15000"/>
         <ReturnType Type="GatePassService.return_GatePassService_postGoodsReceipt"/>
       </Action>
@@ -346,6 +353,9 @@
       </Function>
       <Function Name="getGatePassReport" IsBound="false" IsComposable="false">
         <ReturnType Type="GatePassService.return_GatePassService_getGatePassReport"/>
+      </Function>
+      <Function Name="getOpenGateEntries" IsBound="false" IsComposable="false">
+        <ReturnType Type="GatePassService.return_GatePassService_getOpenGateEntries"/>
       </Function>
       <Annotations Target="GatePassService.EntityContainer/Plants">
         <Annotation Term="Capabilities.DeleteRestrictions">

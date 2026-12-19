@@ -1,6 +1,7 @@
 const cds = require('@sap/cds');
 const { executeHttpRequest } = require('@sap-cloud-sdk/http-client');
 const { randomUUID } = require('node:crypto');
+const zlib = require('node:zlib');
 const aPOMockData = require('./mock/po-mock-data.json');
 const CBO_SERVICE_ROOTS = Object.freeze({
   GateEntries: '/sap/opu/odata/sap/YY1_ZGT_GATE_ENTRY_CDS',
@@ -63,6 +64,7 @@ class GatePassService extends cds.ApplicationService {
     this.on('getGoodsReceiptOpenItems', this._onGetGoodsReceiptOpenItems);
     this.on('getSalesInvoiceDetails', this._onGetSalesInvoiceDetails);
     this.on('getGatePassReport', this._onGetGatePassReport);
+    this.on('getOpenGateEntries', this._onGetOpenGateEntries);
     return super.init();
   }
 
@@ -142,14 +144,39 @@ class GatePassService extends cds.ApplicationService {
     return (value || '').toString().replace(/'/g, "''");
   }
 
+  _getHttpQueryOptions(req) {
+    const oHttpQuery = req?.req?.query || req?.http?.req?.query || req?._?.req?.query || {};
+    const oQueryOptions = req?._queryOptions || {};
+    return { ...oHttpQuery, ...oQueryOptions };
+  }
+
   _getRequestFilter(req) {
-    return (req && req._queryOptions && req._queryOptions.$filter) ? req._queryOptions.$filter : '';
+    const oOpts = this._getHttpQueryOptions(req);
+    return (oOpts.$filter || oOpts.filter || '').toString().trim();
   }
 
   _getRequestTop(req, fallback = 1000) {
-    const sTop = req && req._queryOptions ? req._queryOptions.$top : '';
-    const nTop = Number.parseInt(sTop, 10);
+    const oOpts = this._getHttpQueryOptions(req);
+    const nTop = Number.parseInt(oOpts.$top || oOpts.top || '', 10);
     return Number.isFinite(nTop) && nTop > 0 ? nTop : fallback;
+  }
+
+  _compareGateEntryRecency(a, b) {
+    const sDateA = (a?.entryDate || '').toString();
+    const sDateB = (b?.entryDate || '').toString();
+    if (sDateA !== sDateB) {
+      return sDateB.localeCompare(sDateA);
+    }
+    const sTimeA = (a?.entryTime || '').toString();
+    const sTimeB = (b?.entryTime || '').toString();
+    if (sTimeA !== sTimeB) {
+      return sTimeB.localeCompare(sTimeA);
+    }
+    const fnSeq = (sNo) => {
+      const oMatch = String(sNo || '').match(/(\d+)\s*$/);
+      return oMatch ? Number.parseInt(oMatch[1], 10) : 0;
+    };
+    return fnSeq(b?.gateEntryNumber) - fnSeq(a?.gateEntryNumber);
   }
 
   _buildODataQuery(params = {}) {
@@ -386,12 +413,17 @@ class GatePassService extends cds.ApplicationService {
     );
   }
 
-  async _listCBOEntities(entityName, req, fallbackTop = 1000) {
-    const sFilter = this._getRequestFilter(req);
-    const nTop = this._getRequestTop(req, fallbackTop);
+  async _listCBOEntities(entityName, req, fallbackTop = 1000, options = {}) {
+    const sFilter = (options.$filter !== undefined ? options.$filter : this._getRequestFilter(req)) || '';
+    const nTopRaw = options.$top !== undefined
+      ? Number.parseInt(options.$top, 10)
+      : this._getRequestTop(req, fallbackTop);
+    const nTop = Number.isFinite(nTopRaw) && nTopRaw > 0 ? nTopRaw : fallbackTop;
+    const sOrderBy = (options.$orderby !== undefined ? options.$orderby : '').toString().trim();
     const sQuery = this._buildODataQuery({
       $format: 'json',
       $filter: sFilter || undefined,
+      $orderby: sOrderBy || undefined,
       $top: nTop
     });
     const oResponse = await this._executeCBORequest({
@@ -522,9 +554,22 @@ class GatePassService extends cds.ApplicationService {
   }
 
   _buildGatePassItemCBOPayload(gatePassID, oItem = {}, index = 0) {
+    const oExtra = {};
+    const nItemNo = Number.parseInt(oItem.itemNumber, 10) || (index + 1);
+    oExtra.in = nItemNo;
+    if (oItem.storageLocation) {
+      oExtra.sl = (oItem.storageLocation || '').toString().trim();
+    }
+    if (oItem.goodsRecipient) {
+      oExtra.gr = (oItem.goodsRecipient || '').toString().trim();
+    }
+    if (oItem.deliveryNumber) {
+      oExtra.dn = (oItem.deliveryNumber || '').toString().trim();
+    }
     return {
       ID: randomUUID(),
       gatePass_ID: gatePassID,
+      SAP_Description: JSON.stringify(oExtra).slice(0, 80),
       materialCode: (oItem.materialCode || '').toString(),
       materialDescription: (oItem.materialDescription || '').toString(),
       quantity: Number(this._toNumber(oItem.quantity) || 0).toFixed(3),
@@ -578,7 +623,35 @@ class GatePassService extends cds.ApplicationService {
 
   async _findGateEntryByID(id) {
     const oRow = await this._getCBOEntityByID('GateEntries', id);
-    return this._mapGateEntryFromCBO(oRow);
+    const oEntry = this._mapGateEntryFromCBO(oRow);
+    if (oEntry) {
+      await this._hydrateGateEntriesFromItemsCBO([oEntry]);
+    }
+    return oEntry;
+  }
+
+  async _hydrateGateEntriesFromItemsCBO(aEntries = []) {
+    const aOverflowEntries = (Array.isArray(aEntries) ? aEntries : [])
+      .filter((oEntry) => oEntry && oEntry.ID && oEntry.materialItemsJson === 'CBO_ITEMS');
+    if (!aOverflowEntries.length) {
+      return aEntries;
+    }
+    try {
+      const mItemsByPass = await this._loadGatePassItemsByGatePassIDs(aOverflowEntries.map((oEntry) => oEntry.ID));
+      aOverflowEntries.forEach((oEntry) => {
+        const aCBOItems = (mItemsByPass[oEntry.ID] || [])
+          .slice()
+          .sort((a, b) => (a.itemNumber || 0) - (b.itemNumber || 0));
+        oEntry.materialItemsJson = JSON.stringify(aCBOItems);
+      });
+    } catch (e) {
+      aOverflowEntries.forEach((oEntry) => {
+        if (oEntry.materialItemsJson === 'CBO_ITEMS') {
+          oEntry.materialItemsJson = '[]';
+        }
+      });
+    }
+    return aEntries;
   }
 
   async _findGatePassByID(id) {
@@ -640,18 +713,30 @@ class GatePassService extends cds.ApplicationService {
     if (!oRow) {
       return null;
     }
+    let oExtra = {};
+    const sDesc = (oRow.SAP_Description || oRow.sap_description || '').toString().trim();
+    if (sDesc.startsWith('{')) {
+      try {
+        oExtra = JSON.parse(sDesc) || {};
+      } catch (e) {
+        oExtra = {};
+      }
+    }
     return {
       ID: oRow.ID || oRow.id || null,
       gatePass_ID: oRow.gatePass_ID || oRow.GatePass_ID || null,
-      itemNumber: Number.parseInt(oRow.itemNumber || oRow.ItemNumber || '', 10) || null,
+      itemNumber: Number.parseInt(oRow.itemNumber || oRow.ItemNumber || oExtra.in || '', 10) || null,
+      deliveryNumber: oExtra.dn || '',
       materialCode: oRow.materialCode || oRow.MaterialCode || null,
       materialDescription: oRow.materialDescription || oRow.MaterialDescription || null,
       quantity: this._toNumber(oRow.quantity || oRow.Quantity),
       challanQuantity: this._toNumber(oRow.challanQuantity || oRow.ChallanQuantity),
+      goodsRecipient: oExtra.gr || '',
       unitOfMeasure: oRow.unitOfMeasure || oRow.UnitOfMeasure || null,
       batch: oRow.batch || oRow.Batch || null,
       dateOfManufacture: this._fromODataV2Date(oRow.dateOfManufacture || oRow.DateOfManufacture),
       plant: oRow.plant || oRow.Plant || null,
+      storageLocation: oExtra.sl || null,
       orderItemNumber: oRow.orderItemNumber || oRow.OrderItemNumber || null
     };
   }
@@ -691,7 +776,11 @@ class GatePassService extends cds.ApplicationService {
       return [];
     }
     try {
-      const parsed = JSON.parse(sItemsJson);
+      let sRaw = typeof sItemsJson === 'string' ? sItemsJson.trim() : '';
+      if (sRaw.startsWith('Z:')) {
+        sRaw = zlib.inflateRawSync(Buffer.from(sRaw.slice(2), 'base64')).toString('utf8');
+      }
+      const parsed = typeof sItemsJson === 'string' ? JSON.parse(sRaw) : sItemsJson;
       return Array.isArray(parsed) ? parsed.map((oItem) => this._expandMaterialItemKeys(oItem)) : [];
     } catch (e) {
       return [];
@@ -717,30 +806,53 @@ class GatePassService extends cds.ApplicationService {
     return oShort;
   }
 
-  // Expand a stored (possibly short-key) materialItemsJson string to full field names
+  // Expand a stored (possibly short-key or Z:-deflated) materialItemsJson string to full field names
   _expandMaterialItemsJsonString(vItemsJson) {
     if (!vItemsJson) {
       return vItemsJson || null;
     }
-    try {
-      const parsed = JSON.parse(vItemsJson);
-      if (!Array.isArray(parsed)) {
-        return vItemsJson;
-      }
-      return JSON.stringify(parsed.map((oItem) => this._expandMaterialItemKeys(oItem)));
-    } catch (e) {
+    const aExpanded = this._parseMaterialItemsJson(vItemsJson);
+    if (!aExpanded.length && typeof vItemsJson === 'string' && vItemsJson.trim() !== '[]') {
       return vItemsJson;
     }
+    return JSON.stringify(aExpanded);
   }
 
-  // Single write choke point: parse + drop empty fields + short keys for the 500-char CBO field
+  // Single write choke point: parse + drop empty fields + short keys + deflate if > 500 chars for CBO facet
   _compactMaterialItemsJsonForCBO(vItemsJson, vMovementType) {
     if (!vItemsJson) {
       return undefined;
     }
     const sMovementType = (vMovementType || '').toString().trim().toUpperCase();
     const bIsOutward = sMovementType === 'O' || sMovementType === 'OUT';
-    return JSON.stringify(this._compactMaterialItemsForCBO(this._parseMaterialItemsJson(vItemsJson), bIsOutward));
+    const aCompact = this._compactMaterialItemsForCBO(this._parseMaterialItemsJson(vItemsJson), bIsOutward);
+    const sPlain = JSON.stringify(aCompact);
+    if (sPlain.length <= 500) {
+      return sPlain;
+    }
+    const fnDeflate = (aArr) => `Z:${zlib.deflateRawSync(Buffer.from(JSON.stringify(aArr), 'utf8'), { level: 9 }).toString('base64')}`;
+    let sCompressed = fnDeflate(aCompact);
+    if (sCompressed.length <= 500) {
+      return sCompressed;
+    }
+    // Progressive description trimming fallback for very large item lists (>12 items)
+    for (const nMaxDesc of [20, 10, 0]) {
+      const aTrimmed = aCompact.map((oItem) => {
+        const oCopy = { ...oItem };
+        if (nMaxDesc === 0) {
+          delete oCopy.md;
+        } else if (typeof oCopy.md === 'string' && oCopy.md.length > nMaxDesc) {
+          oCopy.md = oCopy.md.slice(0, nMaxDesc);
+        }
+        return oCopy;
+      });
+      sCompressed = fnDeflate(aTrimmed);
+      if (sCompressed.length <= 500) {
+        return sCompressed;
+      }
+    }
+    // Overflow sentinel: items are persisted in YY1_GATEPASSITEMS and hydrated on read
+    return 'CBO_ITEMS';
   }
 
   // CBO materialItemsJson has a MaxLength facet — drop null/empty fields and,
@@ -752,7 +864,7 @@ class GatePassService extends cds.ApplicationService {
         if (vValue === null || vValue === undefined || vValue === '') {
           return;
         }
-        oCompact[sKey] = vValue;
+        oCompact[sKey] = typeof vValue === 'string' ? vValue.trim() : vValue;
       });
       if (bIsOutward) {
         delete oCompact.dateOfManufacture;
@@ -808,14 +920,118 @@ class GatePassService extends cds.ApplicationService {
     };
   }
 
+  _clearCapListPaging(req) {
+    // CAP re-applies OData $top/$skip on custom READ results. UI5 list bindings
+    // often send a small default page (~20), which is why $batch only returned ~17 GEs.
+    try {
+      if (req?.query?.SELECT) {
+        delete req.query.SELECT.limit;
+        delete req.query.SELECT.orderBy;
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  async _fetchOpenGateEntriesForPicker(req) {
+    const nTop = 5000;
+    // Prefer server-side open filter; fall back to unfiltered + memory filter if CBO rejects it.
+    let aRows = [];
+    try {
+      aRows = await this._listCBOEntities('GateEntries', req, nTop, {
+        $filter: "entryStatus eq 'CREATED' or entryStatus eq 'PARKED'",
+        $orderby: '',
+        $top: nTop
+      });
+    } catch (e) {
+      cds.log('gatepass-ge').warn(`Open GateEntries filtered CBO query failed; falling back. ${e.message}`);
+      aRows = await this._listCBOEntities('GateEntries', req, nTop, {
+        $filter: '',
+        $orderby: '',
+        $top: nTop
+      });
+    }
+    let aEntries = aRows.map((oRow) => this._mapGateEntryFromCBO(oRow)).filter(Boolean);
+    aEntries = aEntries.filter((oEntry) => {
+      const sStatus = (oEntry.entryStatus || '').toString().trim().toUpperCase();
+      return sStatus === 'CREATED' || sStatus === 'PARKED';
+    });
+    aEntries.sort((a, b) => this._compareGateEntryRecency(a, b));
+    // Picker only needs header fields — skip heavy items hydration for speed/size
+    return aEntries.map((oEntry) => ({
+      ID: oEntry.ID,
+      gateEntryNumber: oEntry.gateEntryNumber,
+      entryStatus: oEntry.entryStatus,
+      entryDate: oEntry.entryDate,
+      entryTime: oEntry.entryTime,
+      movementType: oEntry.movementType,
+      referenceType: oEntry.referenceType,
+      referenceNumber: oEntry.referenceNumber,
+      partyNumber: oEntry.partyNumber,
+      partyName: oEntry.partyName,
+      vehicleNumber: oEntry.vehicleNumber,
+      vehicleType: oEntry.vehicleType,
+      transporterName: oEntry.transporterName,
+      driverName: oEntry.driverName,
+      lrNumber: oEntry.lrNumber,
+      plant: oEntry.plant,
+      invoiceDate: oEntry.invoiceDate,
+      invoiceValue: oEntry.invoiceValue,
+      eWayBillNumber: oEntry.eWayBillNumber,
+      eWayBillDate: oEntry.eWayBillDate,
+      shippingAddress: oEntry.shippingAddress,
+      passDate: oEntry.passDate,
+      passTime: oEntry.passTime,
+      passRemarks: oEntry.passRemarks,
+      materialItemsJson: oEntry.materialItemsJson || null
+    }));
+  }
+
+  async _onGetOpenGateEntries(req) {
+    const aEntries = await this._fetchOpenGateEntriesForPicker(req);
+    return {
+      entriesJson: JSON.stringify(aEntries),
+      count: aEntries.length
+    };
+  }
+
   async _onReadGateEntries(req) {
     const sID = this._resolveIDFromRequest(req);
     if (sID) {
       const oEntry = await this._findGateEntryByID(sID);
       return oEntry;
     }
-    const aRows = await this._listCBOEntities('GateEntries', req, 2000);
-    return aRows.map((oRow) => this._mapGateEntryFromCBO(oRow)).filter(Boolean);
+    // Sort by entryDate (not GateEntryNumber): lexical GE number order puts
+    // GE-2026-900xxx ahead of GE-2026-0001xx and hides recent low sequences
+    // when the UI only keeps the first $top page.
+    const sFilter = this._getRequestFilter(req);
+    const nRequestedTop = this._getRequestTop(req, 5000);
+    const nTop = Math.max(nRequestedTop, 5000);
+    const aRows = await this._listCBOEntities('GateEntries', req, nTop, {
+      $filter: sFilter || undefined,
+      $orderby: '',
+      $top: nTop
+    });
+    let aEntries = aRows.map((oRow) => this._mapGateEntryFromCBO(oRow)).filter(Boolean);
+    // If CBO ignored $filter, still honor open-status filters used by GatePass UI
+    if (sFilter && /entryStatus/i.test(sFilter)) {
+      const aWanted = [];
+      if (/CREATED/i.test(sFilter)) {
+        aWanted.push('CREATED');
+      }
+      if (/PARKED/i.test(sFilter)) {
+        aWanted.push('PARKED');
+      }
+      if (/PASS_ISSUED/i.test(sFilter)) {
+        aWanted.push('PASS_ISSUED');
+      }
+      if (aWanted.length) {
+        aEntries = aEntries.filter((oEntry) => aWanted.includes((oEntry.entryStatus || '').toString().trim().toUpperCase()));
+      }
+    }
+    aEntries.sort((a, b) => this._compareGateEntryRecency(a, b));
+    this._clearCapListPaging(req);
+    return this._hydrateGateEntriesFromItemsCBO(aEntries);
   }
 
   async _onCreateGateEntry(req) {
@@ -837,8 +1053,12 @@ class GatePassService extends cds.ApplicationService {
         oPayload._gateEntryNumberWasAutoGenerated = true;
       }
       try {
-        const oCreated = await this._createCBOEntity('GateEntries', this._mapGateEntryToCBO(oPayload));
-        return this._mapGateEntryFromCBO(oCreated) || this._findGateEntryByID(oPayload.ID);
+        const oCBOPayload = this._mapGateEntryToCBO(oPayload);
+        const oCreated = await this._createCBOEntity('GateEntries', oCBOPayload);
+        if (oCBOPayload.materialItemsJson === 'CBO_ITEMS' && oPayload.materialItemsJson) {
+          await this._replaceGatePassItemsForGatePass(oPayload.ID, this._parseMaterialItemsJson(oPayload.materialItemsJson));
+        }
+        return this._findGateEntryByID(oPayload.ID) || this._mapGateEntryFromCBO(oCreated);
       } catch (e) {
         oLastError = e;
         const bIsDuplicate = this._isDuplicateCBOCreateError(e);
@@ -2336,7 +2556,7 @@ class GatePassService extends cds.ApplicationService {
    */
   async _onPostGoodsReceipt(req) {
     const oLog = cds.log('gatepass-gr');
-    const { gateEntryID, itemsJson, poNumber } = req.data || {};
+    const { gateEntryID, itemsJson, poNumber, invoiceValue, invoiceDate } = req.data || {};
     if (!gateEntryID) {
       return req.error(400, 'Gate Entry is mandatory');
     }
@@ -2365,21 +2585,10 @@ class GatePassService extends cds.ApplicationService {
     if (!sPONumber) {
       return req.error(400, 'Reference Purchase Order number is missing');
     }
-    const sInvoiceValue = (oEntry.referenceNumber || '').toString().trim();
+    const sInvoiceValue = (invoiceValue || oEntry.invoiceValue || '').toString().trim();
+    const sInvoiceDateNormalized = this._normalizeDate(invoiceDate || oEntry.invoiceDate);
+    // GatePass Additional Info Remarks (passRemarks) only — maps to GR HeaderText
     const sPassRemarks = (oEntry.passRemarks || '').toString().trim();
-    let sPOHeaderText = '';
-    try {
-      sPOHeaderText = await this._fetchPOHeaderText(sPONumber, req);
-    } catch (e) {
-      this._logRemoteErrorDetails(oLog, `Failed to derive PO header text for PO ${sPONumber}`, e);
-      if (this._isRemoteAuthorizationError(e)) {
-        return req.reject(403, this._buildPOAuthorizationErrorMessage(e));
-      }
-      if (this._isRemoteBusinessValidationError(e)) {
-        return req.reject(400, this._buildS4BusinessValidationErrorMessage());
-      }
-      throw e;
-    }
     let aSavedItems = [];
     if (oEntry.materialItemsJson) {
       aSavedItems = this._parseMaterialItemsJson(oEntry.materialItemsJson);
@@ -2415,6 +2624,9 @@ class GatePassService extends cds.ApplicationService {
 
     const oPostingDate = new Date();
     const sPostingDate = this._toODataV2DateTime(oPostingDate);
+    const sDocumentDate = (sInvoiceDateNormalized && this._isNormalizedDate(sInvoiceDateNormalized))
+      ? this._toODataV2Date(sInvoiceDateNormalized)
+      : sPostingDate;
     const sDefaultStorageLocation = this._getDefaultGRStorageLocation();
     // Gate Entry No goes into each material-document item as YY1_GatePassNo_MMI
     const sGateEntryNumber = (oEntry.gateEntryNumber || '').toString().trim();
@@ -2509,10 +2721,11 @@ class GatePassService extends cds.ApplicationService {
     }
 
     const oPayload = {
-      DocumentDate: sPostingDate,
+      DocumentDate: sDocumentDate,
       PostingDate: sPostingDate,
       GoodsMovementCode: '01',
-      MaterialDocumentHeaderText: this._truncateMaterialDocumentHeaderText(sPOHeaderText || sPassRemarks || ''),
+      // MaterialDocumentHeaderText = GR HeaderText (BKTXT); only from GatePass passRemarks
+      MaterialDocumentHeaderText: this._truncateMaterialDocumentHeaderText(sPassRemarks || ''),
       to_MaterialDocumentItem: {
         results: aMaterialDocItems
       }
@@ -2606,6 +2819,7 @@ class GatePassService extends cds.ApplicationService {
       .filter(Boolean)
       .sort((a, b) => (b.entryDate || '').localeCompare(a.entryDate || ''))
       .slice(0, 2000);
+    await this._hydrateGateEntriesFromItemsCBO(aEntries);
 
     const mExitByEntryID = {};
     const aExitRows = await this._listCBOEntities('GateExit', { _queryOptions: { $top: 5000 } }, 5000);

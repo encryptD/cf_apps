@@ -2448,6 +2448,13 @@
         "poNumber": {
           "type": "cds.String"
         },
+        "invoiceValue": {
+          "type": "cds.String",
+          "length": 50
+        },
+        "invoiceDate": {
+          "type": "cds.Date"
+        },
         "itemsJson": {
           "type": "cds.String",
           "length": 15000
@@ -2588,6 +2595,19 @@
         "elements": {
           "rowsJson": {
             "type": "cds.LargeString"
+          }
+        }
+      }
+    },
+    "GatePassService.getOpenGateEntries": {
+      "kind": "function",
+      "returns": {
+        "elements": {
+          "entriesJson": {
+            "type": "cds.LargeString"
+          },
+          "count": {
+            "type": "cds.Integer"
           }
         }
       }

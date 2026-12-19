@@ -136,9 +136,10 @@ sap.ui.define([
                 return Promise.resolve();
             }
             var oListBinding = oODataModel.bindList("/GateEntries", null, null, null, {
-                $filter: "entryStatus eq 'CREATED'"
+                $filter: "entryStatus eq 'CREATED'",
+                $orderby: "entryDate desc"
             });
-            return oListBinding.requestContexts(0, 500).then(function (aContexts) {
+            return oListBinding.requestContexts(0, 2000).then(function (aContexts) {
                 var aEntries = [];
                 this._mGateEntryContexts = {};
                 aContexts.forEach(function (oContext) {

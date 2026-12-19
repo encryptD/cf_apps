@@ -1,10 +1,14 @@
 sap.ui.define([
     "sap/ui/core/mvc/Controller",
     "sap/ui/model/json/JSONModel",
+    "sap/ui/model/Filter",
+    "sap/ui/model/FilterOperator",
     "sap/m/MessageToast",
     "sap/m/MessageBox",
+    "sap/m/SelectDialog",
+    "sap/m/StandardListItem",
     "sap/base/Log"
-], function (Controller, JSONModel, MessageToast, MessageBox, Log) {
+], function (Controller, JSONModel, Filter, FilterOperator, MessageToast, MessageBox, SelectDialog, StandardListItem, Log) {
     "use strict";
 
     return Controller.extend("com.mdasad.gatepass.controller.GatePassList", {
@@ -36,6 +40,7 @@ sap.ui.define([
                 passDate: new Date(),
                 passTime: this._getCurrentTimeDate(),
                 remarks: "",
+                gateEntryDisplay: "",
                 items: [],
                 gateEntries: [],
                 isGoodsReceiptEnabled: false,
@@ -540,6 +545,7 @@ x        },
             oModel.setProperty("/passDate", new Date());
             oModel.setProperty("/passTime", this._getCurrentTimeDate());
             oModel.setProperty("/remarks", "");
+            oModel.setProperty("/gateEntryDisplay", "");
             oModel.setProperty("/items", []);
             oModel.setProperty("/isGoodsReceiptEnabled", false);
             oModel.setProperty("/isGoodsReceiptBusy", false);
@@ -560,30 +566,117 @@ x        },
             if (!oODataModel) {
                 return Promise.resolve();
             }
-            if (typeof oODataModel.refresh === "function") {
-                oODataModel.refresh();
-            }
-            var oListBinding = oODataModel.bindList("/GateEntries", null, null, null, {
-                $filter: "entryStatus eq 'CREATED' or entryStatus eq 'PARKED'"
-            });
-            return oListBinding.requestContexts(0, 500).then(function (aContexts) {
-                var aOpenEntries = aContexts.map(function (oContext) {
-                    return oContext.getObject();
-                });
-                aOpenEntries.unshift({
-                    ID: "",
-                    gateEntryNumber: "",
-                    vehicleNumber: "",
-                    partyName: ""
+            // Use unbound function — entity $batch READ is hard-capped by OData $top (~20),
+            // which is why the network response only showed ~17 open Gate Entries.
+            var oAction = oODataModel.bindContext("/getOpenGateEntries(...)");
+            return oAction.execute().then(function () {
+                var oResult = oAction.getBoundContext().getObject() || {};
+                var aOpenEntries = [];
+                try {
+                    aOpenEntries = JSON.parse(oResult.entriesJson || "[]");
+                } catch (e) {
+                    aOpenEntries = [];
+                }
+                if (!Array.isArray(aOpenEntries)) {
+                    aOpenEntries = [];
+                }
+                aOpenEntries = aOpenEntries.filter(function (oEntry) {
+                    return !!(oEntry && oEntry.ID && oEntry.gateEntryNumber);
                 });
                 var oModel = this.getView().getModel("pass");
                 oModel.setProperty("/gateEntries", aOpenEntries);
+                if (this._oGateEntrySelectDialog) {
+                    this._oGateEntrySelectDialog.destroy();
+                    this._oGateEntrySelectDialog = null;
+                }
                 Log.info("[GatePassPropagation] _loadOpenGateEntries loaded created entries", JSON.stringify({
-                    count: aOpenEntries.length
+                    count: aOpenEntries.length,
+                    serverCount: oResult.count
                 }), "com.mdasad.gatepass.controller.GatePassList");
             }.bind(this)).catch(function () {
                 MessageToast.show("Could not load Gate Entries");
             });
+        },
+
+        _formatGateEntryDisplay: function (oEntry) {
+            if (!oEntry) {
+                return "";
+            }
+            var aParts = [
+                oEntry.gateEntryNumber || "",
+                oEntry.vehicleNumber || "",
+                oEntry.partyName || ""
+            ].filter(function (sPart) {
+                return !!(sPart && String(sPart).trim());
+            });
+            return aParts.join(" - ");
+        },
+
+        onGateEntryValueHelp: function () {
+            var oModel = this.getView().getModel("pass");
+            var aEntries = oModel.getProperty("/gateEntries") || [];
+            if (!this._oGateEntrySelectDialog) {
+                this._oGateEntrySelectDialog = new SelectDialog({
+                    title: this._getI18nText("selectGateEntry", null, "Select Gate Entry"),
+                    contentHeight: "70%",
+                    contentWidth: "40rem",
+                    // JSONModel + growing only paints the first page (~20) and does not
+                    // reliably load more — that hid GE-2026-0001xx below the fold.
+                    growing: false,
+                    liveChange: function (oEvent) {
+                        var sValue = (oEvent.getParameter("value") || "").toString().trim();
+                        var oBinding = oEvent.getSource().getBinding("items");
+                        if (!oBinding) {
+                            return;
+                        }
+                        if (!sValue) {
+                            oBinding.filter([]);
+                            return;
+                        }
+                        oBinding.filter([
+                            new Filter({
+                                filters: [
+                                    new Filter("gateEntryNumber", FilterOperator.Contains, sValue),
+                                    new Filter("vehicleNumber", FilterOperator.Contains, sValue),
+                                    new Filter("partyName", FilterOperator.Contains, sValue)
+                                ],
+                                and: false
+                            })
+                        ]);
+                    }.bind(this),
+                    confirm: function (oEvent) {
+                        var oItem = oEvent.getParameter("selectedItem");
+                        if (!oItem) {
+                            return;
+                        }
+                        var oCtx = oItem.getBindingContext("pass");
+                        var oEntry = oCtx ? oCtx.getObject() : null;
+                        if (!oEntry || !oEntry.ID) {
+                            return;
+                        }
+                        oModel.setProperty("/gateEntry_ID", oEntry.ID);
+                        oModel.setProperty("/gateEntryDisplay", this._formatGateEntryDisplay(oEntry));
+                        this._clearItemsTableSelection();
+                        this._populateFromGateEntry(oEntry.ID);
+                    }.bind(this)
+                });
+                this.getView().addDependent(this._oGateEntrySelectDialog);
+                this._oGateEntrySelectDialog.bindAggregation("items", {
+                    path: "pass>/gateEntries",
+                    template: new StandardListItem({
+                        title: "{pass>gateEntryNumber}",
+                        description: "{pass>vehicleNumber}",
+                        info: "{pass>partyName}",
+                        type: "Active"
+                    }),
+                    templateShareable: false
+                });
+            }
+            this._oGateEntrySelectDialog.getBinding("items") && this._oGateEntrySelectDialog.getBinding("items").filter([]);
+            this._oGateEntrySelectDialog.open();
+            if (!aEntries.length) {
+                MessageToast.show(this._getI18nText("selectGateEntryFirst", null, "No open Gate Entries loaded"));
+            }
         },
 
         _prefillGateEntryFromRoute: function (oArguments) {
@@ -621,15 +714,11 @@ x        },
                 return;
             }
 
-            var oCombo = this.byId("gateEntryCombo");
-            if (oCombo) {
-                oCombo.setSelectedKey(sGateEntryId);
-                Log.info("[GatePassPropagation] Combo selection set from route", JSON.stringify({
-                    selectedKey: sGateEntryId,
-                    comboSelectedKeyAfterSet: oCombo.getSelectedKey()
-                }), "com.mdasad.gatepass.controller.GatePassList");
-            } else {
-                Log.warning("[GatePassPropagation] gateEntryCombo not found in view during prefill", "", "com.mdasad.gatepass.controller.GatePassList");
+            var oMatchEntry = aEntries.find(function (oEntry) {
+                return oEntry.ID === sGateEntryId;
+            });
+            if (oMatchEntry) {
+                this.getView().getModel("pass").setProperty("/gateEntryDisplay", this._formatGateEntryDisplay(oMatchEntry));
             }
             this._populateFromGateEntry(sGateEntryId);
         },
@@ -697,6 +786,7 @@ x        },
             var sMovementType = (oData.movementType || "I").toString().trim().toUpperCase();
             oModel.setProperty("/gateEntry_ID", oData.ID);
             oModel.setProperty("/gateEntryNumber", oData.gateEntryNumber);
+            oModel.setProperty("/gateEntryDisplay", this._formatGateEntryDisplay(oData));
             oModel.setProperty("/movementType", sMovementType);
             oModel.setProperty("/referenceType", oData.referenceType);
             oModel.setProperty("/referenceNumber", oData.referenceNumber);
@@ -789,6 +879,7 @@ x        },
         },
 
         onGateEntryChange: function (oEvent) {
+            // Legacy ComboBox handler kept for compatibility; value-help path uses onGateEntryValueHelp
             var oSource = oEvent.getSource ? oEvent.getSource() : null;
             var sSelectedKey = oEvent.getParameter("selectedItem")?.getKey() || (oSource && oSource.getSelectedKey ? oSource.getSelectedKey() : "");
             if (!sSelectedKey) {
@@ -944,9 +1035,14 @@ x        },
                 };
             }.bind(this));
 
+            var sInvoiceValue = (oModel.getProperty("/invoiceValue") || "").toString().trim();
+            var oInvoiceDatePicker = this.byId("invoiceDatePicker");
+            var vInvoiceDate = (oInvoiceDatePicker && oInvoiceDatePicker.getDateValue()) || oModel.getProperty("/invoiceDate");
             var oAction = oODataModel.bindContext("/postGoodsReceipt(...)");
             oAction.setParameter("gateEntryID", sGateEntryID);
             oAction.setParameter("poNumber", sReferenceNumber);
+            oAction.setParameter("invoiceValue", sInvoiceValue || null);
+            oAction.setParameter("invoiceDate", this._toOptionalEdmDate(vInvoiceDate));
             oAction.setParameter("itemsJson", JSON.stringify(aPayloadItems));
 
             oAction.execute().then(function () {

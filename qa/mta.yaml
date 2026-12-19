@@ -35,7 +35,7 @@ modules:
 
   - name: gatepass-app-router-test
     type: approuter.nodejs
-    path: ../approuter
+    path: ./approuter
     parameters:
       memory: 256M
       disk-quota: 256M

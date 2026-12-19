@@ -23,16 +23,15 @@
                     <HBox alignItems="End" justifyContent="SpaceBetween">
                         <VBox width="80%">
                             <Label text="{i18n>gateEntryNumber}" required="true"/>
-                            <ComboBox
-                                id="gateEntryCombo"
-                                items="{pass>/gateEntries}"
-                                change=".onGateEntryChange"
-                                selectionChange=".onGateEntryChange"
-                                placeholder="{i18n>selectGateEntry}">
-                                <items>
-                                    <core:Item key="{pass>ID}" text="{pass>gateEntryNumber} - {pass>vehicleNumber} - {pass>partyName}"/>
-                                </items>
-                            </ComboBox>
+                            <Input
+                                id="gateEntryInput"
+                                width="100%"
+                                value="{pass>/gateEntryDisplay}"
+                                placeholder="{i18n>selectGateEntry}"
+                                showValueHelp="true"
+                                valueHelpOnly="true"
+                                valueHelpRequest=".onGateEntryValueHelp"
+                                editable="{= ${pass>/mode} === 'Create' }"/>
                         </VBox>
                         <Button
                             id="goodsReceiptButton"
